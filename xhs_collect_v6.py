@@ -177,6 +177,39 @@ def safe_evidence(ev):
     return result
 
 
+CREDENTIAL_WORDS = r'xsec[_-]?token|xsecToken|cookie|authorization'
+_CREDENTIAL_KEY = re.compile(CREDENTIAL_WORDS, re.I)
+_CREDENTIAL_ASSIGN = re.compile(r'(?:' + CREDENTIAL_WORDS + r')\s*[:=]\s*\S', re.I)
+_XHS_TOKEN_LITERAL = re.compile(r'xsec[_-]?token|xsecToken', re.I)
+
+
+def queue_credential_leak(node, path='queue'):
+    """返回队列中首个敏感凭据位置，否则 None。
+
+    只把「字段名」或「显式凭据赋值形态」判为敏感：真实昵称/正文里出现的裸单词
+    （例如用户昵称 COOKIEGGGG、正文 'authorization letter'）不是凭据，不能误伤。
+    字段名命中、key=value / Header: value 赋值形态、以及小红书专有 xsec token 字面量
+    仍一律拦截，防护范围不缩小。
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            child = path + '.' + str(key)
+            if _CREDENTIAL_KEY.search(str(key)):
+                return child
+            found = queue_credential_leak(value, child)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            found = queue_credential_leak(value, '%s[%d]' % (path, index))
+            if found:
+                return found
+    elif isinstance(node, str):
+        if _CREDENTIAL_ASSIGN.search(node) or _XHS_TOKEN_LITERAL.search(node):
+            return path
+    return None
+
+
 class Collector:
     def __init__(self, config, args):
         self.config, self.args = config, args
@@ -1102,8 +1135,9 @@ class Collector:
                 if len(note['imageList']) != n['image_count'] or meta['detail_status'] != 'complete' or n['status'] != 'pending':
                     raise ValueError('不完整或未待审候选')
                 new_count += 1
-        if re.search(r'xsec[_-]?token|xsecToken|cookie|authorization', json.dumps(self.queue, ensure_ascii=False), re.I):
-            raise ValueError('安全队列出现敏感token字段')
+        leak = queue_credential_leak(self.queue)
+        if leak:
+            raise ValueError('安全队列出现敏感token字段：' + leak)
         audit = {'passed': True, 'checked_at': now(), 'coverage': coverage,
                  'store_notes': len(identifiers), 'seed_notes': seed_count, 'pending_new_notes': new_count,
                  'decoded_image_refs': images, 'schema': 'report_v6', 'asset_root': self.store['asset_root'],
