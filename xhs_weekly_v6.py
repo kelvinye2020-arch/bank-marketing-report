@@ -241,9 +241,126 @@ def collect(args):
     return subprocess.run(command, cwd=ROOT, env=python_env()).returncode
 
 
+BANK_ALIASES = (
+    ('工商银行', '工行'), ('工行', '工行'), ('建设银行', '建行'), ('建行', '建行'),
+    ('中国银行', '中行'), ('中行', '中行'), ('农业银行', '农行'), ('农行', '农行'),
+    ('招商银行', '招行'), ('招行', '招行'), ('交通银行', '交行'), ('交行', '交行'),
+    ('邮政储蓄银行', '邮储'), ('邮储银行', '邮储'), ('邮储', '邮储'),
+    ('平安银行', '平安'), ('平安', '平安'), ('中信银行', '中信'), ('中信', '中信'),
+    ('兴业银行', '兴业'), ('兴业', '兴业'), ('光大银行', '光大'), ('光大', '光大'),
+    ('浦发银行', '浦发'), ('浦发', '浦发'), ('民生银行', '民生'), ('民生', '民生'),
+    ('广发银行', '广发'), ('广发', '广发'), ('华夏银行', '华夏'), ('华夏', '华夏'),
+    ('汇丰银行', '汇丰'), ('汇丰', '汇丰'),
+)
+
+
+def normalize_marketing_object(text):
+    """把冗长的银行对象标签压成 6 字以内短名，返回 (短名, 可补进topics的细节)。"""
+    if not isinstance(text, str) or not text.strip():
+        return text, ''
+    raw = text.strip()
+    found = []
+    for long, short in BANK_ALIASES:
+        if long in raw and short not in found:
+            found.append(short)
+    region = ''
+    m = re.search(r'[（(]([^）)]{1,4})[）)]', raw)
+    if m:
+        region = m.group(1).strip()
+    elif re.search(r'([\u4e00-\u9fa5]{2,4})分行', raw):
+        region = re.search(r'([\u4e00-\u9fa5]{2,4})分行', raw).group(1)
+    if len(found) >= 2 or re.search(r'多银行|跨银行|跨品牌|支付宝渠道', raw):
+        short = '多银行'
+    elif len(found) == 1:
+        short = found[0] + (f'（{region}）' if region and len(found[0] + region) + 2 <= 7 else '')
+    elif '对象待核验' in raw:
+        short = '对象待核验'
+    else:
+        short = raw[:6]
+    detail = ''
+    parts = re.split(r'[／/]', raw)
+    if len(parts) > 1:
+        tail = parts[-1].strip()
+        if 2 <= len(tail) <= 14 and tail not in BANK_ALIASES:
+            detail = tail
+    return short, detail
+
+
+def apply_display_rules(args):
+    """构建前幂等净化 reviews.json：
+    ① 营销栏规则A：近7天全留 + 更早仅点赞>=100，其余转 internal（不删除证据）；
+    ② 营销栏对象标签归一化成短名，细节补进 topics。
+    被本期摘要引用的证据自动保护，避免规则A与 claims 自相矛盾。
+    返回统计字典；无变化时完全不写盘。
+    """
+    import copy
+    sources = source_paths(args)
+    store = read_json(sources['store'])
+    reviews = read_json(sources['reviews'])
+    editorial = read_json(sources['editorial'])
+    manifest = read_json(sources['manifest'])
+    end = datetime.strptime(manifest['as_of'], '%Y-%m-%d').date()
+    recent_start = end - timedelta(days=6)
+    byid = {row['id']: row for row in store['notes']}
+    protected = set()
+    for items in editorial.get('insights', {}).values():
+        for item in items:
+            protected.update(item.get('refs') or [])
+    for item in editorial.get('overview', []):
+        protected.update(item.get('refs') or [])
+
+    moved, normalized = [], []
+    for nid, review in reviews['reviews'].items():
+        section = review.get('primary_section')
+        if section == 'marketing':
+            row = byid.get(nid) or {}
+            pub_raw = (row.get('evidence') or {}).get('pub') or ''
+            try:
+                pub = datetime.strptime(str(pub_raw)[:10], '%Y-%m-%d').date()
+            except ValueError:
+                pub = None
+            likes = (row.get('display_metrics') or {}).get('likes')
+            if pub and pub < recent_start and not (type(likes) is int and likes >= 100) and nid not in protected:
+                review['primary_section'] = 'internal'
+                moved.append(nid)
+        if review.get('primary_section') == 'marketing' or (nid in moved and review.get('object')):
+            original = review.get('object')
+            short, detail = normalize_marketing_object(original)
+            if short != original:
+                review['object'] = short
+                if detail and isinstance(review.get('topics'), list) and detail not in review['topics']:
+                    review['topics'].append(detail)
+                normalized.append(nid)
+    if not moved and not normalized:
+        return {'changed': False, 'rule_a_moved': 0, 'object_normalized': 0, 'as_of': manifest['as_of']}
+    marker = {'schema_version': 1, 'as_of': manifest['as_of'], 'run_id': manifest['run_id'],
+              'rule_a_moved': len(moved), 'object_normalized': len(normalized),
+              'recent_start': recent_start.isoformat(),
+              'protected_refs': len(protected),
+              'note': '规则A只改展示归属转internal、不删除证据；对象标签只归一化为短名，原文/图片/哈希不变'}
+    reviews['display_rules'] = marker
+    scope = reviews.get('review_scope', '')
+    suffix = (' 另有 %d 篇存量营销样本按规则A（近七天之外且累计点赞<100）仅调整展示归属转internal，'
+              '%d 篇对象标签统一为短名；原文、图片、evidence_sha256、image_sha256 与审核结论均未改动，'
+              '未删除任何证据。' % (len(moved), len(normalized)))
+    if suffix.strip() not in scope:
+        reviews['review_scope'] = scope + suffix
+    path = sources['reviews']
+    tmp = path.with_name(path.name + '.new')
+    tmp.write_text(json.dumps(reviews, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(tmp, path)
+    print('[display-rules] 规则A转internal=%d 标签归一化=%d 摘要保护=%d'
+          % (len(moved), len(normalized), len(protected)), file=sys.stderr, flush=True)
+    return {'changed': True, 'rule_a_moved': len(moved), 'object_normalized': len(normalized),
+            'as_of': manifest['as_of'], 'protected_refs': len(protected)}
+
+
 def build(args):
     import report_v6
     config = config_check(args.config)
+    # 规则A与对象标签归一化必须在读取来源之前完成，之后的 initial/封缄才与实际字节一致。
+    if not args.test_fixture:
+        apply_display_rules(args)
     sources = source_paths(args)
     initial = hashes(sources)
     inputs = [read_json(sources[k]) for k in SOURCES]
