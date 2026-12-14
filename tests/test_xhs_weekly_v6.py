@@ -940,8 +940,11 @@ class CollectorRolloverTests(unittest.TestCase):
         scheduled = []
         with patch.object(fresh, 'schedule', side_effect=lambda tasks, fn: scheduled.extend(tasks)):
             fresh.search()
+        n_fixed = sum(len(v) for v in self.config['fixed_groups'].values())
+        n_supp = len(self.config['supplements'])
         self.assertEqual([t['key'] for t in scheduled],
-                         ['f%02d' % i for i in range(1, 16)] + ['s01', 's02', 's03'])
+                         ['f%02d' % i for i in range(1, n_fixed + 1)] +
+                         ['s%02d' % i for i in range(1, n_supp + 1)])
         self.assertEqual(fresh.manifest['search_succeeded'], 0)
         self.assertEqual(list(fresh.raw.iterdir()), [])
 
@@ -965,10 +968,10 @@ class CollectorRolloverTests(unittest.TestCase):
                 patch.object(collector_module.Collector, 'request', autospec=True, side_effect=request) as tools, \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(collector_module.main(), 0)
-        self.assertEqual(tools.call_count, 18)
+        self.assertEqual(tools.call_count, sum(len(v) for v in self.config['fixed_groups'].values()) + len(self.config['supplements']))
         manifest = collector_module.load(self.old.manifest_path)
         self.assertEqual(manifest['run_id'], 'new-week')
-        self.assertEqual(manifest['search_succeeded'], 18)
+        self.assertEqual(manifest['search_succeeded'], sum(len(v) for v in self.config['fixed_groups'].values()) + len(self.config['supplements']))
         self.assertTrue((self.old.run / 'archive/archive_hashes.json').is_file())
         self.assertEqual(collector_module.load(self.old.store_path)['notes'], self.old.store['notes'])
 

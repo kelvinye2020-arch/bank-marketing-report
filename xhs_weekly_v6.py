@@ -188,7 +188,7 @@ def coverage_check(manifest, config):
         need(section in config['fixed_groups'], '补充词归属栏目缺失')
         expected.append(dict(item, key='s%02d' % index, section=section, required=False, mode='recent'))
     actual = {g['key']: g for g in manifest['groups']}
-    need(set(actual) == {g['key'] for g in expected}, 'coverage 必须是 config 完整 15 词及至多三个补充，不能仅单栏')
+    need(set(actual) == {g['key'] for g in expected}, 'coverage 必须是 config 完整固定词及至多三个补充，不能仅单栏')
     for group in expected:
         row = actual[group['key']]
         need(all(row.get(k) == v for k, v in group.items()), '检索词、栏目或模式与 config 不一致')

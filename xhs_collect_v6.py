@@ -273,7 +273,7 @@ class Collector:
             self.manifest = {'schema_version': 6, 'run_id': self.runid, 'started_at': self.cutoff,
                 'data_as_of': self.end.date().isoformat(), 'cutoff_at': self.cutoff,
                 'window_start': self.lower.isoformat(), 'config_sha256': digest(config),
-                'fixed_required': 15, 'supplement_required': len(config['supplements']),
+                'fixed_required': sum(len(v) for v in config['fixed_groups'].values()), 'supplement_required': len(config['supplements']),
                 'searches': [], 'details': [], 'status': 'pending', 'search_status': 'pending',
                 'blockers': [], 'raw_private': True, 'all_results_reviewed': False}
             if rollover:
@@ -718,9 +718,10 @@ class Collector:
         rows = self.manifest['searches']
         fixed_ok = sum(r['mode'] == 'default' and r['status'] == 'ok' for r in rows)
         supplement_ok = sum(r['mode'] == 'recent' and r['status'] == 'ok' for r in rows)
+        n_fixed = self.manifest['fixed_required']
         self.manifest.update(fixed_success=fixed_ok, supplement_success=supplement_ok,
-            search_status='pass' if fixed_ok == 15 and supplement_ok == len(supplements) else 'fail',
-            status='pass' if fixed_ok == 15 and supplement_ok == len(supplements) else 'fail',
+            search_status='pass' if fixed_ok == n_fixed and supplement_ok == len(supplements) else 'fail',
+            status='pass' if fixed_ok == n_fixed and supplement_ok == len(supplements) else 'fail',
             search_finished_at=now(), login_validated_by_nonerror_search=any(r['status'] == 'ok' for r in rows),
             unique_search_note_ids=len(self.catalog))
         self.prepare_queue()
@@ -1189,27 +1190,25 @@ def validate(config):
     if config.get('schema_version') != 6:
         raise ValueError('配置schema错误')
     groups = config.get('fixed_groups') or {}
-    if set(groups) != {'marketing', 'product', 'sentiment'} or [len(groups[g]) for g in ('marketing', 'product', 'sentiment')] != [7, 4, 4]:
-        raise ValueError('固定词必须15=7+4+4')
     expected = {
-        'marketing': ['银行立减金', '银行满减优惠活动', '信用卡微信支付优惠', '银行绑卡优惠', '工行立减金', '建行立减金', '中行立减金'],
-        'product': ['理财通转账', '理财通会员权益', '零钱通余额宝', '理财通信用卡还款'],
+        'marketing': ['银行立减金', '银行满减优惠活动', '银行绑卡优惠', '工行立减金', '建行立减金', '中行立减金'],
+        'product': ['理财通转账', '理财通会员权益', '零钱通余额宝', '理财通信用卡还款', '微信小金罐'],
         'sentiment': ['理财通投诉', '理财通还款手续费', '零钱通转出失败', '零钱通到账时间']}
+    sections = ('marketing', 'product', 'sentiment')
+    if set(groups) != set(sections) or [len(groups[g]) for g in sections] != [len(expected[g]) for g in sections]:
+        raise ValueError('固定词数量必须与放行名单一致')
     if groups != expected:
-        raise ValueError('固定15词必须逐字一致，不得临时换词')
+        raise ValueError('固定词必须逐字一致，不得临时换词')
     words = [kw for kws in groups.values() for kw in kws]
-    if len(set(words)) != 15 or any(not isinstance(w, str) or not w.strip() for w in words):
+    if len(set(words)) != len(words) or any(not isinstance(w, str) or not w.strip() for w in words):
         raise ValueError('关键词重复或为空')
     if config['default_mode'] != {'arguments': 'keyword-only', 'sort_by': '综合', 'publish_time': '不限'}:
         raise ValueError('固定词必须keyword-only默认综合不限')
-    if [i['keyword'] for i in config['supplements']] != ['银行立减金', '理财通会员权益', '零钱通不能付款']:
-        raise ValueError('补充槽位必须为指定三词')
-    for item in config['supplements'][:2]:
+    if [i['keyword'] for i in config['supplements']] != ['银行立减金', '理财通会员权益']:
+        raise ValueError('补充槽位必须为指定两词')
+    for item in config['supplements']:
         if item['keyword'] not in words or item['filters'] != {'sort_by': '最新', 'publish_time': '一周内'}:
             raise ValueError('补充词与显式filters不合规')
-    third = config['supplements'][2]
-    if third['filters'] != {'sort_by': '综合', 'publish_time': '不限'} or third.get('section') != 'sentiment':
-        raise ValueError('第三补充词必须为零钱通不能付款+综合不限+归属问题舆情')
     rt = config['runtime']
     required = {'ports': [18076, 18077], 'recycle_after_calls': 1, 'search_timeout_seconds': 65,
         'search_cold_retries': 1, 'consecutive_failure_stop': 2, 'detail_timeout_seconds': 55,
